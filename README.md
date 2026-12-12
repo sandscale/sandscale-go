@@ -8,7 +8,7 @@ The server decides everything: permissions, plan limits, quotas, entitlements, k
 regions. The SDK sends your request as you (your API key or your own sign-in token) and hands
 back the server's answer, including its error code and message.
 
-Documentation: https://sandscale.dev/docs. Licensed under Apache-2.0.
+Documentation: https://docs.sandscale.dev. Licensed under Apache-2.0.
 
 ## Install
 
