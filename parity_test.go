@@ -365,22 +365,22 @@ func TestSnapshotWaitsUntilReady(t *testing.T) {
 		fmt.Fprint(w, `{"id":"s1","instance_id":"sb1","status":"ready","size_bytes":2048,"project_id":"p1","ready_at":"2026-12-26T10:00:00Z"}`)
 	})
 	c := m.rc()
-	snap, err := c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{Label: "base"}, WithRegion("us"))
+	snap, err := c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{Label: "base"}, WithRegion("us"), WithWait())
 	if err != nil || snap.Status != "ready" || snap.SizeBytes != 2048 || snap.ProjectID != "p1" || snap.ReadyAt.Year() != 2026 || snap.Region != "us" || gets.Load() != 3 {
 		t.Fatalf("%+v %v gets=%d", snap, err, gets.Load())
 	}
 	if k := m.idemKeys(); len(k) != 1 || !strings.HasPrefix(k[0], "snapshot-") {
 		t.Fatalf("the snapshot is sent with a key of its own: %v", k)
 	}
-	// NoWait returns the snapshot still being taken.
+	// By default the first answer is returned, as in 1.0.
 	gets.Store(0)
-	snap, err = c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{}, WithNoWait())
+	snap, err = c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{})
 	if err != nil || snap.Status != "creating" || gets.Load() != 0 {
 		t.Fatalf("%+v %v", snap, err)
 	}
 	// A failed snapshot is a typed error with its failure.
 	m.json("GET /api/v1/sandbox/snapshots/s1", 200, `{"id":"s1","status":"failed","failure":"disk full"}`)
-	_, err = c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{})
+	_, err = c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{}, WithWait())
 	api, ok := AsAPIError(err)
 	if !ok || api.Code != "snapshot_failed" || !strings.Contains(api.Message, "disk full") || !errors.Is(err, ErrConflict) {
 		t.Fatalf("%v", err)
@@ -406,18 +406,22 @@ func TestStartFromASnapshotWaitsForTheRestore(t *testing.T) {
 		fmt.Fprint(w, `{"id":"sb1","status":"running"}`)
 	})
 	c := m.rc()
-	box, err := c.Sandboxes.Create(ctx(), CreateSandboxParams{SnapshotID: "s1"})
+	box, err := c.Sandboxes.Create(ctx(), CreateSandboxParams{SnapshotID: "s1"}, WithWait())
 	if err != nil || box.Status != "running" || gets.Load() != 3 {
 		t.Fatalf("%+v %v", box, err)
 	}
-	// NoWait returns the restoring box with its restore.
-	box, err = c.Sandboxes.Create(ctx(), CreateSandboxParams{SnapshotID: "s1"}, WithNoWait())
+	// By default the restoring box is returned with its restore, as in 1.0.
+	gets.Store(0)
+	box, err = c.Sandboxes.Create(ctx(), CreateSandboxParams{SnapshotID: "s1"})
+	if gets.Load() != 0 {
+		t.Fatal("Create read the box while waiting was not asked for")
+	}
 	if err != nil || box.Status != StatusRestoring || box.Restore == nil || box.Restore.SnapshotID != "s1" || box.Restore.StartedAt.Year() != 2026 {
 		t.Fatalf("%+v %v", box, err)
 	}
 	// A box whose restore failed.
 	m.json("GET /api/v1/sandbox/instances/sb1", 200, `{"id":"sb1","status":"terminated","end_reason":"restore_failed","end_summary":"Failed: its /workspace could not be restored"}`)
-	_, err = c.Sandboxes.Create(ctx(), CreateSandboxParams{SnapshotID: "s1"})
+	_, err = c.Sandboxes.WaitRestored(ctx(), "sb1")
 	if api, ok := AsAPIError(err); !ok || api.Code != "snapshot_restore_failed" || !errors.Is(err, ErrConflict) {
 		t.Fatalf("%v", err)
 	}

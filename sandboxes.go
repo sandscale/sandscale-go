@@ -179,8 +179,8 @@ func (s *Sandbox) attach(region string, raw json.RawMessage) { s.Region, s.Raw =
 // Retry-After.
 //
 // A start from a snapshot may answer while /workspace is still being restored (status
-// StatusRestoring): Create then waits until it is running, up to 30 minutes (WithWaitTimeout), or
-// returns it at once with WithNoWait. A box whose restore failed is an *APIError with code
+// StatusRestoring). Create returns it at once; pass WithWait (or WithWaitTimeout) to wait until it
+// is running, or call WaitRestored. A box whose restore failed is an *APIError with code
 // snapshot_restore_failed.
 func (s *SandboxesService) Create(ctx context.Context, p CreateSandboxParams, opts ...CallOption) (*Sandbox, error) {
 	cc := applyCall(opts)
@@ -189,19 +189,22 @@ func (s *SandboxesService) Create(ctx context.Context, p CreateSandboxParams, op
 	if err != nil {
 		return nil, err
 	}
-	if box.Status == StatusRestoring && !cc.noWait {
+	if box.Status == StatusRestoring && cc.wait {
 		return s.WaitRestored(ctx, box.ID, append(opts, func(c *callConfig) { c.region = region })...)
 	}
 	return box, nil
 }
 
-// WithNoWait returns a start from a snapshot, or a snapshot, at once while it is still being
-// restored or taken, instead of waiting for it.
-func WithNoWait() CallOption { return func(c *callConfig) { c.noWait = true } }
+// WithWait makes Create (for a sandbox still restoring from a snapshot) and Snapshot wait until the
+// sandbox is running or the snapshot is ready, up to 30 minutes (WithWaitTimeout). Without it they
+// return the server's first answer, as in 1.0.
+func WithWait() CallOption { return func(c *callConfig) { c.wait = true } }
 
-// WithWaitTimeout bounds the wait of Create (for a restoring sandbox), Snapshot and WaitRestored
+// WithWaitTimeout is WithWait with a bound on the wait. WaitRestored always waits and takes it too
 // (default 30 minutes).
-func WithWaitTimeout(d time.Duration) CallOption { return func(c *callConfig) { c.waitTimeout = d } }
+func WithWaitTimeout(d time.Duration) CallOption {
+	return func(c *callConfig) { c.wait, c.waitTimeout = true, d }
+}
 
 const longWaitDefault = 30 * time.Minute
 
@@ -456,9 +459,10 @@ type SnapshotParams struct {
 	Label string
 }
 
-// Snapshot snapshots the sandbox's /workspace and waits until it is ready, up to 30 minutes
-// (WithWaitTimeout); WithNoWait returns it at once with status "creating". A snapshot that failed
-// is an *APIError with code snapshot_failed naming the failure. Start a new sandbox from it with
+// Snapshot snapshots the sandbox's /workspace and returns the server's answer, which may still say
+// status "creating" (read it with Snapshots.Get). With WithWait or WithWaitTimeout it waits until the
+// snapshot is ready, and a snapshot that failed is an *APIError with code snapshot_failed naming
+// the failure. Start a new sandbox from it with
 // CreateSandboxParams.SnapshotID.
 //
 // The call is sent with an Idempotency-Key (WithIdempotencyKey, else one of its own, the same on
@@ -478,7 +482,7 @@ func (s *SandboxesService) Snapshot(ctx context.Context, id string, p SnapshotPa
 	if err != nil {
 		return nil, err
 	}
-	if cc.noWait {
+	if !cc.wait {
 		return snap, nil
 	}
 	deadline := cc.deadline()

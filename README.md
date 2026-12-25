@@ -118,8 +118,8 @@ A repository that is not public and that no source connection covers is refused 
 ## Snapshots, forks, preview links, private networks
 
 ```go
-snap, err := client.Sandboxes.Snapshot(ctx, box.ID, sandscale.SnapshotParams{Label: "ready"}) // waits until ready
-box2, err := client.Sandboxes.Create(ctx, sandscale.CreateSandboxParams{SnapshotID: snap.ID})  // waits for the restore
+snap, err := client.Sandboxes.Snapshot(ctx, box.ID, sandscale.SnapshotParams{Label: "ready"}, sandscale.WithWait()) // waits until ready
+box2, err := client.Sandboxes.Create(ctx, sandscale.CreateSandboxParams{SnapshotID: snap.ID}, sandscale.WithWait())  // waits for the restore
 
 fork, err := client.Sandboxes.Fork(ctx, box.ID, sandscale.ForkParams{Count: 4})                 // children have the parent's size
 
@@ -131,8 +131,9 @@ _, err = client.Sandboxes.JoinPrivateNetwork(ctx, box.ID)
 _, err = client.Sandboxes.SetPrivateServices(ctx, box.ID, []sandscale.PrivateService{{Name: "web", Port: 3000}})
 ```
 
-`Create` and `Snapshot` return once the sandbox is running or the snapshot is ready; pass
-`WithNoWait()` to get the answer at once and `WithWaitTimeout` to bound the wait (default 30 minutes).
+`Create` and `Snapshot` return the server's first answer, which can be a sandbox still `restoring` or a
+snapshot still `creating`. Pass `WithWait()` to wait until the sandbox is running or the snapshot is ready
+(`WithWaitTimeout(d)` bounds the wait, default 30 minutes), or call `WaitRestored` on a restoring box.
 Open web network access is `CreateSandboxParams{Network: sandscale.NetworkOpenWeb}`; `Sandboxes.OpenWeb`
 says whether it is offered now.
 

@@ -269,7 +269,7 @@ type CallOption func(*callConfig)
 
 type callConfig struct {
 	idemKey     string
-	noWait      bool
+	wait        bool
 	waitTimeout time.Duration
 	region      string
 	fileMode    string

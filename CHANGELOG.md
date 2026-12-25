@@ -18,9 +18,9 @@ Python SDKs for what the Go module covers.
   `Policy.PublicPreview` reads the organization's switch.
 - Fast start: `Repo`, `Ref` and `Caches` on a start (a public repository on github.com or gitlab.com
   needs no connection), and `Sandbox.Repo`, `Sandbox.Start` and `Sandbox.DiskMB` on the answer.
-- Snapshots: `Snapshot` waits until the snapshot is ready and a start from a snapshot waits for its
-  restore (`StatusRestoring`, `Sandbox.Restore`, `WaitRestored`); `WithNoWait` and `WithWaitTimeout`
-  change that. Snapshots carry `ProjectID`, `TemplateID`, `Image`, `CreatedBy` and `ReadyAt`.
+- Snapshots: a start from a snapshot reports `StatusRestoring` with `Sandbox.Restore`; `WaitRestored`
+  waits for it, and `WithWait` / `WithWaitTimeout` make `Create` and `Snapshot` wait until the sandbox
+  runs or the snapshot is ready. Waiting is opt in: without it both return the first answer, as in 1.0. Snapshots carry `ProjectID`, `TemplateID`, `Image`, `CreatedBy` and `ReadyAt`.
 - Forks: `Sandboxes.Fork`, `GetFork` and `ListForks`. Children have the parent's size, and the server
   refuses another with `ErrForkSizeFixed`.
 - Usage and quota: `Usage` carries `Limits`, `Daily`, `Period`, `Included`, `Ramp`, `Free`, `Boost` and

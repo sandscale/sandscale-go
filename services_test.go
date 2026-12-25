@@ -416,11 +416,11 @@ func TestSnapshots(t *testing.T) {
 	m.json("POST /api/v1/sandbox/instances/sb1/snapshot", 201, `{"id":"s1","instance_id":"sb1","status":"creating","label":"before","size_bytes":0}`)
 	m.json("GET /api/v1/sandbox/instances/sb1/snapshots", 200, `{"snapshots":[{"id":"s1","instance_id":"sb1","status":"ready","label":"before","size_bytes":2048,"sha256":"ab"}]}`)
 	c := m.client()
-	s, err := c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{Label: "before"}, WithNoWait())
+	s, err := c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{Label: "before"})
 	if err != nil || s.ID != "s1" || s.Status != "creating" || bodyOf(t, m.last())["label"] != "before" {
 		t.Fatalf("%+v %v", s, err)
 	}
-	if _, err := c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{}, WithNoWait()); err != nil || len(m.last().Body) != 0 {
+	if _, err := c.Sandboxes.Snapshot(ctx(), "sb1", SnapshotParams{}); err != nil || len(m.last().Body) != 0 {
 		t.Fatalf("no label sends no body: %q %v", m.last().Body, err)
 	}
 	list, err := c.Sandboxes.ListSnapshots(ctx(), "sb1")
