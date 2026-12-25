@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 - unreleased
+## 1.2.0 - 2026-12-26
 
 New methods and fields; nothing existing changed shape. Matches the 1.2.0 of the TypeScript and
 Python SDKs for what the Go module covers.
