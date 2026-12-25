@@ -21,7 +21,7 @@ import (
 var (
 	routeMu   sync.Mutex
 	routeSeen = map[string]bool{}
-	idSegment = regexp.MustCompile(`/(instances|runs|templates|snapshots|webhooks|workspaces|ports|orgs|backups)/[^/]+`)
+	idSegment = regexp.MustCompile(`/(instances|runs|templates|snapshots|webhooks|workspaces|ports|orgs|backups|preview-links|private-networks|forks)/[^/]+`)
 	routeLine = regexp.MustCompile(`^(?:\S+ )?((?:GET|POST|PUT|PATCH|DELETE) /\S*)`)
 	braces    = regexp.MustCompile(`\{[^}/]*\}`)
 )

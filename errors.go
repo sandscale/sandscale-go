@@ -64,6 +64,13 @@ type kindError struct{ kind Kind }
 
 func (e kindError) Error() string { return "sandscale: " + e.kind.String() }
 
+// codeError is a sentinel for one server error code. It matches by Code, so it never changes the
+// Kind of an answer: an answer that already matched a family sentinel (for example
+// network_not_in_plan matches ErrEntitlement) matches that family as before.
+type codeError struct{ code string }
+
+func (e codeError) Error() string { return "sandscale: " + e.code }
+
 // Sentinel errors for errors.Is. An *APIError matches the sentinel of its Kind and of the
 // families it belongs to: rate limited is also limit exceeded; sandbox waking is also service
 // unavailable; service unavailable is also a server error.
@@ -81,6 +88,34 @@ var (
 	ErrServer             error = kindError{KindServer}
 	ErrServiceUnavailable error = kindError{KindServiceUnavailable}
 	ErrSandboxWaking      error = kindError{KindSandboxWaking}
+)
+
+// Error codes of answers a caller may want to handle on their own. The sentinels below match them
+// with errors.Is.
+const (
+	// CodeImageUpdating is a 503 with Retry-After: Sandscale is updating the template's image on its
+	// sandbox hosts and the host the start was placed on does not have it yet. Nothing was started.
+	CodeImageUpdating = "image_updating"
+	// CodeRepoNotPublic is a 404 from the repository relay: the repository is not public on its
+	// host (the host asks for a sign-in, or it does not exist).
+	CodeRepoNotPublic = "repo_not_public"
+	// CodeRepositoryNotCovered is a 404 of a start that named a repository that is not public and
+	// that no source connection of the organization covers. Nothing was started.
+	CodeRepositoryNotCovered = "repository_not_covered"
+	// CodeNetworkNotInPlan is a 403: the plan does not include open web network access.
+	CodeNetworkNotInPlan = "network_not_in_plan"
+	// CodeForkSizeFixed is a 400: a fork's children have the size of their parent.
+	CodeForkSizeFixed = "fork_size_fixed"
+)
+
+// Sentinels for single error codes, for errors.Is. They match the answer's Code and leave its
+// Kind alone, so every family sentinel that matched before still matches.
+var (
+	ErrImageUpdating        error = codeError{CodeImageUpdating}
+	ErrRepoNotPublic        error = codeError{CodeRepoNotPublic}
+	ErrRepositoryNotCovered error = codeError{CodeRepositoryNotCovered}
+	ErrNetworkNotInPlan     error = codeError{CodeNetworkNotInPlan}
+	ErrForkSizeFixed        error = codeError{CodeForkSizeFixed}
 )
 
 // APIError is the server's answer to a call that failed. It carries the server's own code and
@@ -114,6 +149,9 @@ func (e *APIError) Error() string {
 
 // Is makes errors.Is(err, sandscale.ErrNotFound) and the other sentinels work.
 func (e *APIError) Is(target error) bool {
+	if c, ok := target.(codeError); ok {
+		return e.Code == c.code
+	}
 	t, ok := target.(kindError)
 	if !ok {
 		return false

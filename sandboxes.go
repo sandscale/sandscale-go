@@ -43,8 +43,12 @@ type CreateSandboxParams struct {
 	DiskMB   int `json:"disk_mb,omitempty"`
 	// TTLSeconds is the time until the sandbox stops (server default 3600, at most 86400).
 	TTLSeconds int `json:"ttl_seconds,omitempty"`
-	// Network is "none" (default) or "allowlist".
+	// Network is NetworkNone (default), NetworkAllowlist or NetworkOpenWeb.
 	Network string `json:"network,omitempty"`
+	// NetworkHosts and NetworkPresets name the hosts and registry presets of an allowlist
+	// sandbox, within the person's network ceiling; empty uses the organization's default allowlist.
+	NetworkHosts   []string `json:"network_hosts,omitempty"`
+	NetworkPresets []string `json:"network_presets,omitempty"`
 	// Image is an OCI image pinned by digest (name@sha256:...).
 	Image string `json:"image,omitempty"`
 	// Runtime places the sandbox on a runtime ("firecracker" for Sandscale organizations).
@@ -57,6 +61,25 @@ type CreateSandboxParams struct {
 	Labels        map[string]string `json:"labels,omitempty"`
 	// Metadata["project_id"] runs the sandbox in a project.
 	Metadata map[string]string `json:"metadata,omitempty"`
+
+	// Repo starts the sandbox with a repository checked out: "owner/name" for GitHub, a GitLab
+	// project path, or the https address of a repository on github.com or gitlab.com. A public
+	// repository there needs no source connection (the clone is read only); a private one must be
+	// covered by one of the organization's source connections. A repository that is neither
+	// refuses the start with 404 repository_not_covered (ErrRepositoryNotCovered) before anything
+	// starts. Repo cannot be combined with SnapshotID. The answer's Repo says where it is.
+	Repo string `json:"repo,omitempty"`
+	// Ref is the branch, tag or commit to check out with Repo; empty is the default branch.
+	Ref string `json:"ref,omitempty"`
+	// Caches restores the organization's dependency caches for the lockfiles of the checkout. It
+	// needs Repo. Off unless asked: an entry is whatever a member saved first, so restoring one
+	// trusts that member's files.
+	Caches bool `json:"caches,omitempty"`
+
+	// PrivateNetwork joins the sandbox to its private network as it starts, and Services is what it
+	// offers there (at most 16).
+	PrivateNetwork bool             `json:"private_network,omitempty"`
+	Services       []PrivateService `json:"services,omitempty"`
 }
 
 // Suspend says whether pause and resume are possible now, as the server says.
@@ -65,6 +88,48 @@ type Suspend struct {
 	CanResume bool   `json:"can_resume"`
 	Reason    string `json:"reason,omitempty"`
 }
+
+// SandboxRestore names the snapshot a restoring sandbox is restored from.
+type SandboxRestore struct {
+	SnapshotID string `json:"snapshot_id"`
+	StartedAt  Time   `json:"started_at"`
+}
+
+// RepoCache is one dependency cache looked up for a checkout.
+type RepoCache struct {
+	// Ecosystem is "npm", "pip", "cargo" or "gomod".
+	Ecosystem string `json:"ecosystem"`
+	Lockfile  string `json:"lockfile"`
+	// Status is "restored", "miss" or "skipped".
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+	// SavedBy is the user id of the member who saved a restored entry.
+	SavedBy string `json:"saved_by,omitempty"`
+}
+
+// RepoCheckout is what a start that named a repository checked out, and where.
+type RepoCheckout struct {
+	Repository string `json:"repository"`
+	Ref        string `json:"ref,omitempty"`
+	// Commit is the commit that was checked out.
+	Commit string `json:"commit,omitempty"`
+	// Dir is the checkout's directory in the sandbox: run your commands there.
+	Dir string `json:"dir"`
+	// Public is true for a public repository cloned without a source connection.
+	Public bool `json:"public,omitempty"`
+	// Host is the public host of a public repository.
+	Host string `json:"host,omitempty"`
+	// GrantID is the sandbox's git grant of a connection's repository; Mode is "read" or "read_write".
+	GrantID string `json:"grant_id,omitempty"`
+	Mode    string `json:"mode,omitempty"`
+	// CloneMS is how long the clone took on the server's clock.
+	CloneMS int64 `json:"clone_ms"`
+	// Caches is set only for a start with Caches: one entry per lockfile found.
+	Caches []RepoCache `json:"caches,omitempty"`
+}
+
+// Status of a sandbox started from a snapshot until its /workspace is restored.
+const StatusRestoring = "restoring"
 
 // Sandbox is one sandbox.
 type Sandbox struct {
@@ -81,6 +146,21 @@ type Sandbox struct {
 	StartedAt    Time              `json:"started_at"`
 	TerminatedAt Time              `json:"terminated_at"`
 	Suspend      *Suspend          `json:"suspend,omitempty"`
+	// DiskMB is the size of /workspace in MiB, and Network the network mode the box got (a start's
+	// answer).
+	DiskMB  int    `json:"disk_mb,omitempty"`
+	Network string `json:"network,omitempty"`
+	// Start is "warm" when a box started ahead was handed over, "cold" when it was booted (a
+	// start's answer).
+	Start string `json:"start,omitempty"`
+	// Repo says what a start with Repo checked out.
+	Repo *RepoCheckout `json:"repo,omitempty"`
+	// Restore is set while Status is StatusRestoring.
+	Restore *SandboxRestore `json:"restore,omitempty"`
+	// EndReason is why an ended sandbox ended, as a code (for example "restore_failed"), and
+	// EndSummary the line a list shows for it.
+	EndReason  string `json:"end_reason,omitempty"`
+	EndSummary string `json:"end_summary,omitempty"`
 
 	// Region is the region the sandbox lives in; pass it to later calls with WithRegion.
 	Region string `json:"-"`
@@ -91,9 +171,90 @@ type Sandbox struct {
 func (s *Sandbox) attach(region string, raw json.RawMessage) { s.Region, s.Raw = region, raw }
 
 // Create starts a sandbox. Limits, entitlement and policy are decided by the server.
+//
+// The start is sent with an Idempotency-Key (WithIdempotencyKey, else one of the call's own, the
+// same on every retry), so it is retried after a connection error, 429, 502, 503 or 504 without
+// ever starting a second sandbox. A 503 image_updating (ErrImageUpdating: the template's image is
+// being updated on the sandbox hosts, nothing was started) is one of them, waiting for its
+// Retry-After.
+//
+// A start from a snapshot may answer while /workspace is still being restored (status
+// StatusRestoring): Create then waits until it is running, up to 30 minutes (WithWaitTimeout), or
+// returns it at once with WithNoWait. A box whose restore failed is an *APIError with code
+// snapshot_restore_failed.
 func (s *SandboxesService) Create(ctx context.Context, p CreateSandboxParams, opts ...CallOption) (*Sandbox, error) {
-	region := s.c.regionOf(applyCall(opts).region)
-	return getResource[Sandbox](ctx, s.c, request{method: http.MethodPost, path: "/api/v1/sandbox/instances", body: p, region: region}, region)
+	cc := applyCall(opts)
+	region := s.c.regionOf(cc.region)
+	box, err := getResource[Sandbox](ctx, s.c, request{method: http.MethodPost, path: "/api/v1/sandbox/instances", body: p, region: region, idemKey: cc.keyOf("start")}, region)
+	if err != nil {
+		return nil, err
+	}
+	if box.Status == StatusRestoring && !cc.noWait {
+		return s.WaitRestored(ctx, box.ID, append(opts, func(c *callConfig) { c.region = region })...)
+	}
+	return box, nil
+}
+
+// WithNoWait returns a start from a snapshot, or a snapshot, at once while it is still being
+// restored or taken, instead of waiting for it.
+func WithNoWait() CallOption { return func(c *callConfig) { c.noWait = true } }
+
+// WithWaitTimeout bounds the wait of Create (for a restoring sandbox), Snapshot and WaitRestored
+// (default 30 minutes).
+func WithWaitTimeout(d time.Duration) CallOption { return func(c *callConfig) { c.waitTimeout = d } }
+
+const longWaitDefault = 30 * time.Minute
+
+func pollWait(attempt int) time.Duration {
+	return min(2*time.Second, time.Duration(500<<min(attempt, 4))*time.Millisecond)
+}
+
+func (cc callConfig) deadline() time.Time {
+	d := cc.waitTimeout
+	if d <= 0 {
+		d = longWaitDefault
+	}
+	return time.Now().Add(d)
+}
+
+// WaitRestored waits until a sandbox started from a snapshot has its /workspace restored (status
+// running). A sandbox the server ended while restoring is an *APIError with code
+// snapshot_restore_failed (its restore failed) or sandbox_ended.
+func (s *SandboxesService) WaitRestored(ctx context.Context, id string, opts ...CallOption) (*Sandbox, error) {
+	deadline := applyCall(opts).deadline()
+	for attempt := 0; ; attempt++ {
+		box, err := s.Get(ctx, id, opts...)
+		if err != nil {
+			return nil, err
+		}
+		switch box.Status {
+		case "running":
+			return box, nil
+		case StatusRestoring:
+		default:
+			code := "sandbox_ended"
+			if box.EndReason == "restore_failed" {
+				code = "snapshot_restore_failed"
+			}
+			why := box.EndSummary
+			if why == "" {
+				why = box.Status
+			}
+			return nil, &APIError{Status: http.StatusConflict, Code: code, Kind: KindConflict,
+				Message: "sandbox " + id + " ended while its /workspace was restored from a snapshot: " + why}
+		}
+		if time.Now().After(deadline) {
+			snap := ""
+			if box.Restore != nil {
+				snap = box.Restore.SnapshotID
+			}
+			return nil, &APIError{Status: http.StatusGatewayTimeout, Code: "timeout", Kind: KindServer,
+				Message: "sandbox " + id + " is still restoring /workspace from snapshot " + snap + "; read it again later"}
+		}
+		if err := s.c.sleep(ctx, pollWait(attempt)); err != nil {
+			return nil, err
+		}
+	}
 }
 
 // Get returns one sandbox.
@@ -276,6 +437,12 @@ type Snapshot struct {
 	CreatedAt Time   `json:"created_at"`
 	ExpiresAt Time   `json:"expires_at"`
 	Failure   string `json:"failure,omitempty"`
+	// ProjectID, TemplateID and Image say where the snapshot came from; ReadyAt is when it was complete.
+	ProjectID  string `json:"project_id,omitempty"`
+	TemplateID string `json:"template_id,omitempty"`
+	Image      string `json:"image,omitempty"`
+	CreatedBy  string `json:"created_by,omitempty"`
+	ReadyAt    Time   `json:"ready_at"`
 
 	Region string          `json:"-"`
 	Raw    json.RawMessage `json:"-"`
@@ -289,8 +456,13 @@ type SnapshotParams struct {
 	Label string
 }
 
-// Snapshot snapshots the sandbox's /workspace. Start a new sandbox from it with
+// Snapshot snapshots the sandbox's /workspace and waits until it is ready, up to 30 minutes
+// (WithWaitTimeout); WithNoWait returns it at once with status "creating". A snapshot that failed
+// is an *APIError with code snapshot_failed naming the failure. Start a new sandbox from it with
 // CreateSandboxParams.SnapshotID.
+//
+// The call is sent with an Idempotency-Key (WithIdempotencyKey, else one of its own, the same on
+// every retry), so a retry never takes a second snapshot.
 func (s *SandboxesService) Snapshot(ctx context.Context, id string, p SnapshotParams, opts ...CallOption) (*Snapshot, error) {
 	e, err := seg(id)
 	if err != nil {
@@ -300,8 +472,37 @@ func (s *SandboxesService) Snapshot(ctx context.Context, id string, p SnapshotPa
 	if p.Label != "" {
 		body = map[string]string{"label": p.Label}
 	}
-	region := s.c.regionOf(applyCall(opts).region)
-	return getResource[Snapshot](ctx, s.c, request{method: http.MethodPost, path: "/api/v1/sandbox/instances/" + e + "/snapshot", body: body, region: region}, region)
+	cc := applyCall(opts)
+	region := s.c.regionOf(cc.region)
+	snap, err := getResource[Snapshot](ctx, s.c, request{method: http.MethodPost, path: "/api/v1/sandbox/instances/" + e + "/snapshot", body: body, region: region, idemKey: cc.keyOf("snapshot")}, region)
+	if err != nil {
+		return nil, err
+	}
+	if cc.noWait {
+		return snap, nil
+	}
+	deadline := cc.deadline()
+	for attempt := 0; snap.Status == "creating"; attempt++ {
+		if time.Now().After(deadline) {
+			return nil, &APIError{Status: http.StatusGatewayTimeout, Code: "timeout", Kind: KindServer,
+				Message: "snapshot " + snap.ID + " is still being taken; read it again later"}
+		}
+		if err := s.c.sleep(ctx, pollWait(attempt)); err != nil {
+			return nil, err
+		}
+		if snap, err = s.c.Snapshots.Get(ctx, snap.ID, func(c *callConfig) { c.region = region }); err != nil {
+			return nil, err
+		}
+	}
+	if snap.Status == "failed" {
+		why := snap.Failure
+		if why == "" {
+			why = "no reason given"
+		}
+		return nil, &APIError{Status: http.StatusConflict, Code: "snapshot_failed", Kind: KindConflict,
+			Message: "snapshot " + snap.ID + " failed: " + why}
+	}
+	return snap, nil
 }
 
 // ListSnapshots lists the snapshots of one sandbox.

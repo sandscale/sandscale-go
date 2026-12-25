@@ -30,6 +30,8 @@ type mock struct {
 	mu  sync.Mutex
 	req []recorded
 	h   map[string]http.HandlerFunc // "METHOD /path"
+	// keys are the Idempotency-Keys of the requests that sent one, in order.
+	keys []string
 }
 
 func newMock(t *testing.T) *mock {
@@ -38,6 +40,9 @@ func newMock(t *testing.T) *mock {
 		body, _ := io.ReadAll(r.Body)
 		logRoute(r.Method, r.URL.EscapedPath())
 		m.mu.Lock()
+		if k := r.Header.Get("Idempotency-Key"); k != "" {
+			m.keys = append(m.keys, k)
+		}
 		m.req = append(m.req, recorded{r.Method, r.URL.EscapedPath(), r.URL.RawQuery, r.Header.Get("Authorization"), r.Header.Get("X-Org-ID"), r.Header.Get("User-Agent"), r.Header.Get("Accept"), body})
 		h := m.h[r.Method+" "+r.URL.EscapedPath()]
 		m.mu.Unlock()
@@ -316,8 +321,21 @@ func TestRetriesSafeCallsOnly(t *testing.T) {
 	if _, err := c.Sandboxes.Create(context.Background(), CreateSandboxParams{}); !errors.Is(err, ErrServiceUnavailable) {
 		t.Fatal(err)
 	}
-	if posts.Load() != 1 {
-		t.Fatalf("a POST is sent once, got %d", posts.Load())
+	// A start carries an Idempotency-Key, so it is retried like a safe call and never starts twice.
+	if posts.Load() != 3 {
+		t.Fatalf("a start is retried with its key, got %d", posts.Load())
+	}
+	var stops atomic.Int32
+	m.on("POST /api/v1/sandbox/instances/x/pause", func(w http.ResponseWriter, r *http.Request) {
+		stops.Add(1)
+		w.WriteHeader(503)
+		fmt.Fprint(w, `{"error":{"code":"overloaded","message":"busy"}}`)
+	})
+	if _, err := c.Sandboxes.Pause(context.Background(), "x"); !errors.Is(err, ErrServiceUnavailable) {
+		t.Fatal(err)
+	}
+	if stops.Load() != 1 {
+		t.Fatalf("a POST without a key is sent once, got %d", stops.Load())
 	}
 
 	// Kill switch, entitlement and region refusals are never retried.
