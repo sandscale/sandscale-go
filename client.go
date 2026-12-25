@@ -6,6 +6,8 @@ package sandscale
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,6 +65,8 @@ type Client struct {
 	Policy *PolicyService
 	// Account reads usage and the region list.
 	Account *AccountService
+	// PrivateNetworks reads the private networks of your sandboxes and the organization's setting.
+	PrivateNetworks *PrivateNetworksService
 
 	baseURL    string
 	front      bool
@@ -230,6 +234,7 @@ func NewClient(opts ...Option) (*Client, error) {
 	c.Templates = &TemplatesService{c}
 	c.Policy = &PolicyService{c}
 	c.Account = &AccountService{c}
+	c.PrivateNetworks = &PrivateNetworksService{c}
 	return c, nil
 }
 
@@ -263,10 +268,36 @@ func checkURL(raw, what string) (string, error) {
 type CallOption func(*callConfig)
 
 type callConfig struct {
-	region   string
-	fileMode string
-	cursor   string
-	limit    int
+	idemKey     string
+	wait        bool
+	waitTimeout time.Duration
+	region      string
+	fileMode    string
+	cursor      string
+	limit       int
+}
+
+// WithIdempotencyKey sends an Idempotency-Key with a call that starts something (Sandboxes.Create,
+// Sandboxes.Snapshot): the same key makes one sandbox or one snapshot however often the call is
+// sent. Those two calls send a key of their own when you give none, the same on every retry, which
+// is what lets them be retried safely.
+func WithIdempotencyKey(key string) CallOption { return func(c *callConfig) { c.idemKey = key } }
+
+// callKey makes a key for one call: sent with it and with every retry of it.
+func callKey(kind string) string {
+	var b [16]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		panic("sandscale: no randomness for an idempotency key: " + err.Error())
+	}
+	return kind + "-" + hex.EncodeToString(b[:])
+}
+
+// keyOf is the Idempotency-Key of a call: the caller's, else one of the call's own.
+func (cc callConfig) keyOf(kind string) string {
+	if cc.idemKey != "" {
+		return cc.idemKey
+	}
+	return callKey(kind)
 }
 
 func applyCall(opts []CallOption) callConfig {
@@ -445,6 +476,9 @@ type request struct {
 	stream  bool // return the open response; no timeout beyond ctx
 	noAuth  bool
 	noOrg   bool
+	// idemKey is sent as Idempotency-Key. A call that carries one may be retried like a safe call:
+	// the server answers a repeat with the first answer.
+	idemKey string
 }
 
 type cancelBody struct {
@@ -489,7 +523,7 @@ func (c *Client) send(ctx context.Context, r request) (*http.Response, []byte, e
 		auth = "Bearer " + tok
 	}
 	retries := 0
-	if retryableMethod(r.method) {
+	if retryableMethod(r.method) || r.idemKey != "" {
 		retries = c.maxRetries
 	}
 	for attempt := 0; ; attempt++ {
@@ -551,6 +585,9 @@ func (c *Client) attempt(ctx context.Context, r request, u, auth string, payload
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if r.idemKey != "" {
+		req.Header.Set("Idempotency-Key", r.idemKey)
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {

@@ -233,9 +233,32 @@ type SandboxPolicy struct {
 	EgressPresets        []string `json:"egress_presets"`
 	// Hibernation is "default", "on" or "off".
 	Hibernation string `json:"hibernation,omitempty"`
+	// ForkForTeammate is "default", "on" or "off", and ForkForTeammateAllowed what it resolves to
+	// now. A person changes the setting in the console.
+	ForkForTeammate        string `json:"fork_for_teammate,omitempty"`
+	ForkForTeammateAllowed bool   `json:"fork_for_teammate_allowed,omitempty"`
+	// PlanName and Limits are set for a Sandscale organization: its plan, and who sets each
+	// effective size (the plan or the policy).
+	PlanName string        `json:"plan_name,omitempty"`
+	Limits   *PolicyLimits `json:"limits,omitempty"`
 
 	Region string          `json:"-"`
 	Raw    json.RawMessage `json:"-"`
+}
+
+// QuotaLimit is one effective limit: the number that applies (0 when unlimited) and who sets it.
+type QuotaLimit struct {
+	Value int `json:"value"`
+	// BoundBy is "plan" or "policy".
+	BoundBy   string `json:"bound_by"`
+	Unlimited bool   `json:"unlimited"`
+}
+
+// PolicyLimits are a Sandscale organization's effective sizes.
+type PolicyLimits struct {
+	Instances QuotaLimit `json:"instances"`
+	CPU       QuotaLimit `json:"cpu"`
+	MemMB     QuotaLimit `json:"mem_mb"`
 }
 
 func (p *SandboxPolicy) attach(region string, raw json.RawMessage) { p.Region, p.Raw = region, raw }
@@ -274,14 +297,117 @@ func (p *PolicyService) Set(ctx context.Context, u SandboxPolicyUpdate, opts ...
 // AccountService reads usage and the region list.
 type AccountService struct{ c *Client }
 
+// UsageLimits are what the plan allows across every region. A count or a number of seconds of -1
+// means no cap.
+type UsageLimits struct {
+	Plan                string `json:"plan"`
+	MaxBoxes            int    `json:"max_boxes"`
+	VCPUSeconds         int64  `json:"vcpu_seconds"`
+	GPUs                bool   `json:"gpus"`
+	VCPUHourPriceMicros int64  `json:"vcpu_hour_price_micros"`
+	// IncludedVCPUSeconds is the month's vCPU-seconds a paid plan includes.
+	IncludedVCPUSeconds int64 `json:"included_vcpu_seconds"`
+	PlanPriceMicros     int64 `json:"plan_price_micros,omitempty"`
+	// FairUse is true when the Free plan's fair-use rules apply.
+	FairUse               bool  `json:"fair_use"`
+	DailyVCPUSeconds      int64 `json:"daily_vcpu_seconds"`
+	RampDays              int   `json:"ramp_days"`
+	RampMaxBoxes          int   `json:"ramp_max_boxes"`
+	RampDailyVCPUSeconds  int64 `json:"ramp_daily_vcpu_seconds"`
+	TrustGitHubMinAgeDays int   `json:"trust_github_min_age_days"`
+}
+
+// DailyUsage is the rolling 24-hour cap of a plan that has one.
+type DailyUsage struct {
+	WindowSeconds    int64 `json:"window_seconds"`
+	UsedVCPUSeconds  int64 `json:"used_vcpu_seconds"`
+	LimitVCPUSeconds int64 `json:"limit_vcpu_seconds"`
+	LeftVCPUSeconds  int64 `json:"left_vcpu_seconds"`
+	// AtCap is true while the cap is used: running boxes are paused and starts are refused until RetryAt.
+	AtCap   bool `json:"at_cap"`
+	RetryAt Time `json:"retry_at"`
+}
+
+// PeriodUsage is the usage window the numbers count in.
+type PeriodUsage struct {
+	StartsAt         Time  `json:"starts_at"`
+	ResetsAt         Time  `json:"resets_at"`
+	UsedVCPUSeconds  int64 `json:"used_vcpu_seconds"`
+	LimitVCPUSeconds int64 `json:"limit_vcpu_seconds"`
+	LeftVCPUSeconds  int64 `json:"left_vcpu_seconds"`
+}
+
+// IncludedUsage is what a paid plan includes in its usage window and what is left of it. Past it,
+// usage is billed per vCPU-hour when Overage is on; with Overage off new boxes are refused and
+// running ones stopped.
+type IncludedUsage struct {
+	VCPUSeconds                int64 `json:"vcpu_seconds"`
+	UsedVCPUSeconds            int64 `json:"used_vcpu_seconds"`
+	LeftVCPUSeconds            int64 `json:"left_vcpu_seconds"`
+	Overage                    bool  `json:"overage"`
+	OverageVCPUHourPriceMicros int64 `json:"overage_vcpu_hour_price_micros"`
+}
+
+// RampUsage is the new-account ramp of the Free plan.
+type RampUsage struct {
+	Active           bool     `json:"active"`
+	EndsAt           Time     `json:"ends_at"`
+	MaxBoxes         int      `json:"max_boxes"`
+	DailyVCPUSeconds int64    `json:"daily_vcpu_seconds"`
+	TrustSignals     []string `json:"trust_signals"`
+	// LiftWith is what is offered to lift the ramp now ("github_account").
+	LiftWith         []string `json:"lift_with"`
+	GitHubMinAgeDays int      `json:"github_min_age_days,omitempty"`
+}
+
+// BoostUsage is the organization's holiday boost: its extra hours, what has been used of them and
+// when it ends. Active says whether its hours apply now.
+type BoostUsage struct {
+	Active           bool  `json:"active"`
+	ExtraVCPUSeconds int64 `json:"extra_vcpu_seconds"`
+	UsedVCPUSeconds  int64 `json:"used_vcpu_seconds"`
+	ClaimedAt        Time  `json:"claimed_at"`
+	EndsAt           Time  `json:"ends_at"`
+}
+
+// FreeUsage is the organization's hold on its login's one Free plan.
+type FreeUsage struct {
+	// Claim is "held", "unclaimed" or "held_by_another".
+	Claim string `json:"claim"`
+}
+
+// CodeModeUsage is the code mode runs of the window and the vCPU-seconds they were charged (part
+// of VCPUSecondsUsed, not in addition to it).
+type CodeModeUsage struct {
+	Runs        int64 `json:"runs"`
+	VCPUSeconds int64 `json:"vcpu_seconds"`
+}
+
 // Usage is the usage of the month across every region.
 type Usage struct {
-	Month           string          `json:"month"`
-	VCPUSecondsUsed float64         `json:"vcpu_seconds_used"`
-	VCPUSecondsLeft float64         `json:"vcpu_seconds_left"`
-	RunningBoxes    int             `json:"running_boxes"`
-	RunningByRegion map[string]int  `json:"running_by_region"`
-	Raw             json.RawMessage `json:"-"`
+	OrgID           string         `json:"org_id,omitempty"`
+	Month           string         `json:"month"`
+	VCPUSecondsUsed float64        `json:"vcpu_seconds_used"`
+	VCPUSecondsLeft float64        `json:"vcpu_seconds_left"`
+	RunningBoxes    int            `json:"running_boxes"`
+	RunningByRegion map[string]int `json:"running_by_region"`
+	// ReportIntervalSeconds is how often the regions report: the answer is at most that old.
+	ReportIntervalSeconds int `json:"report_interval_seconds,omitempty"`
+	// Limits is what the plan allows.
+	Limits *UsageLimits `json:"limits,omitempty"`
+	// Daily is set when the organization has a daily cap; Period and Ramp for the Free plan;
+	// Included for a paid plan; Boost while a holiday boost is claimed.
+	Daily    *DailyUsage    `json:"daily,omitempty"`
+	Period   *PeriodUsage   `json:"period,omitempty"`
+	Included *IncludedUsage `json:"included,omitempty"`
+	Ramp     *RampUsage     `json:"ramp,omitempty"`
+	Boost    *BoostUsage    `json:"boost,omitempty"`
+	// Free is the organization's hold on its login's one Free plan: "held", "unclaimed" or
+	// "held_by_another" (a start is refused with free_already_claimed). Free plan only.
+	Free     *FreeUsage    `json:"free,omitempty"`
+	CodeMode CodeModeUsage `json:"code_mode"`
+
+	Raw json.RawMessage `json:"-"`
 }
 
 func (u *Usage) attach(_ string, raw json.RawMessage) { u.Raw = raw }
